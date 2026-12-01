@@ -14,6 +14,7 @@ from src.pipeline.backtest import (
     _build_price_matrix,
     backtest_strategy_with_rebalancing,
     generate_live_signals,
+    resolve_train_end,
 )
 from src.pipeline.etl import get_data_pipeline
 from src.utils.logger import setup_logger
@@ -139,6 +140,7 @@ def run_pipeline(market_config: dict) -> None:
             model,
             benchmark_ticker=bench_ticker,
             market_config=market_config,
+            oos_start=resolve_train_end(model),
         )
 
         # 4. Signaux live (séance N)

@@ -166,6 +166,8 @@ class AlphaEdgeEnsemble(BaseEstimator, ClassifierMixin):
     meta_model_: LogisticRegression | None = field(init=False, default=None)
     scaler_: StandardScaler | None = field(init=False, default=None)
     features_: list[str] | None = field(init=False, default=None)
+    # Dernière date vue à l'entraînement : le backtest ne doit commencer qu'après.
+    train_end_: pd.Timestamp | None = field(init=False, default=None)
     classes_: np.ndarray = field(init=False)
 
     def __post_init__(self):
@@ -202,6 +204,8 @@ class AlphaEdgeEnsemble(BaseEstimator, ClassifierMixin):
             raise ValueError("Aucune feature disponible dans df.")
 
         X = _prepare_X(df, self.features_)
+        if "date" in (df.index.names or []):
+            self.train_end_ = df.index.get_level_values("date").max()
         trials_each = max(10, self.n_optuna_trials // 2)
 
         logger.info("  [1/3] XGBoost...")

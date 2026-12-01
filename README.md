@@ -9,7 +9,6 @@ Machine-learning driven stock selection and portfolio allocation, deployed on th
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
 [![Streamlit App](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://cac40-smart-portfolio-asset.streamlit.app/)
 [![MLflow Registry](https://img.shields.io/badge/MLflow-Model%20Registry-0194E2.svg)](https://soradata-alphaedge-registry.hf.space)
-[![GitHub release (latest by date)](https://img.shields.io/github/v/release/SORADATA/CAC40-Quantitative-Analysis-Predictive-Asset-Allocation?color=orange&label=version)](https://github.com/SORADATA/CAC40-Quantitative-Analysis-Predictive-Asset-Allocation/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Code Style: Black](https://img.shields.io/badge/code%20style-black-000000.svg)](https://github.com/psf/black)
 
@@ -17,7 +16,8 @@ Machine-learning driven stock selection and portfolio allocation, deployed on th
 [📊 **Performance**](#-performance) •
 [🏗️ **Architecture**](#️-architecture) •
 [🚀 **Quick Start**](#-quick-start) •
-[🐛 **Issues**](https://github.com/SORADATA/CAC40-Quantitative-Analysis-Predictive-Asset-Allocation/issues)
+[👥 **Authors**](#-authors) •
+[🐛 **Issues**](https://github.com/mathiawelia-cyber/Alphaedge-quant-analytics/issues)
 
 </div>
 
@@ -79,21 +79,29 @@ The production setup targets the **CAC40**. Market-specific settings live in `co
 
 > ⚠️ Backtest results, **not live trading results**. Past performance does not guarantee future results.
 
-| Metric | Strategy | CAC40 (benchmark) |
-|---|:---:|:---:|
-| Annualized return | _TBD_ | _TBD_ |
-| Annualized volatility | _TBD_ | _TBD_ |
-| Sharpe ratio | _TBD_ | _TBD_ |
-| Max drawdown | _TBD_ | _TBD_ |
-| Calmar ratio | _TBD_ | _TBD_ |
-| Avg. monthly turnover | _TBD_ | n/a |
+The daily pipeline publishes the backtest (strategy vs CAC40, drawdown, turnover) to the dashboard. Since the corrections below, the backtest **only starts after the end of the model's training data**, so the curve is out-of-sample.
 
-**Backtest setup** (fill in before publishing):
+Latest model card (`src/models/model_card.json`), test set of the last months:
 
-- Period: _YYYY-MM to YYYY-MM_
-- Rebalancing: monthly
-- Transaction cost: _X bps_ per trade (`TRANSACTION_COST`), management fee: _X%_ per year
-- Universe: current CAC40 constituents _(see Limitations: survivorship bias)_
+| Metric | Value |
+|---|:---:|
+| ROC AUC (test) | 0.58 (baseline 0.50) |
+| Average precision (test) | 0.64 |
+| Walk-forward AUC | 0.50 – 0.66 depending on the window |
+
+**Backtest setup**: monthly rebalancing, 10 bps per trade (`TRANSACTION_COST`), 2 % annual management fee, universe = current CAC40 constituents _(see Limitations: survivorship bias)_.
+
+---
+
+## 🛠️ Corrections in this version
+
+This repository is a copy of the original [SORADATA/Alphaedge-quant-analytics](https://github.com/SORADATA/Alphaedge-quant-analytics) with three methodological fixes in `src/pipeline/backtest.py`:
+
+1. **Out-of-sample backtest.** The model now records the last date seen in training (`train_end_`); the dashboard backtest starts after it. Before, the 2-year backtest overlapped the training period and overstated performance.
+2. **Black-Litterman views now drive the weights.** `min_cvar()` ignores expected returns, so the ML views had no effect on allocation. The optimizer now targets a return halfway between the minimum-CVaR portfolio and the best attainable Black-Litterman return. The prior is the equilibrium (equal-weight, risk aversion 2.5) instead of the noisy historical mean, which swamped the views.
+3. **No same-day look-ahead.** Features are computed at the rebalancing-day close; the position now earns returns from the *next* session only.
+
+Also: weight bounds are widened when fewer than 5 stocks are selected (3 × 20 % could not sum to 100 %, which silently forced an equal-weight fallback).
 
 ---
 
@@ -159,8 +167,8 @@ The top row is the **daily inference pipeline**; the bottom box is the **trainin
 ### Installation
 
 ```bash
-git clone https://github.com/SORADATA/CAC40-Quantitative-Analysis-Predictive-Asset-Allocation.git
-cd CAC40-Quantitative-Analysis-Predictive-Asset-Allocation
+git clone https://github.com/mathiawelia-cyber/Alphaedge-quant-analytics.git
+cd Alphaedge-quant-analytics
 python -m venv venv
 source venv/bin/activate  # On Windows: venv\Scripts\activate
 pip install -r requirements.txt
@@ -186,7 +194,7 @@ python src/models/train.py
 ```text
 .
 ├── .github/workflows/        # daily_update, ml_pipeline, release, pre-release, python-app
-├── config/markets/           # one config file per market (cac40.json)
+├── config/markets/           # one config file per market (cac40.yml, nasdaq.yml, em_core.yml)
 ├── docs/                     # architecture.md and dashboard screenshots
 ├── notebooks/                # exploratory analysis
 ├── src/
@@ -210,15 +218,16 @@ python src/models/train.py
 
 ### Add a new market
 
-Create a new file in `config/markets/`, for example `sp500.json`:
+Create a new file in `config/markets/`, for example `sp500.yml`:
 
-```json
-{
-  "market_name": "SP500",
-  "tickers": ["AAPL", "MSFT", "GOOGL", "AMZN", "NVDA"],
-  "ff_region": "US",
-  "benchmark_ticker": "^GSPC"
-}
+```yaml
+market_name: "SP500"
+benchmark_ticker: "^GSPC"
+ff_region: "US"
+tickers:
+  - "AAPL"
+  - "MSFT"
+  - "NVDA"
 ```
 
 `daily_run.py` loops over every market configuration, so the new market is picked up automatically. A dedicated model can be trained and stored in `src/models/<MARKET>/`.
@@ -267,6 +276,13 @@ This repository is for **educational and research purposes only**. It does not c
 
 ---
 
+## 👥 Authors
+
+- **Moussa Sissoko** ([SORADATA](https://github.com/SORADATA)): project lead, ML models and original codebase.
+- **Mathias Ewakina AWELI** ([mathiawelia-cyber](https://github.com/mathiawelia-cyber)): portfolio optimization (Black-Litterman, CVaR, backtest), economic analysis and report, dashboard and automated pipeline; methodological corrections in this version.
+
+---
+
 ## 🙏 Acknowledgments
 
 Developed as part of the **Master 2 - Statistics Expertise for Finance & Economics** program at **Université de Lorraine**.
@@ -277,6 +293,6 @@ Built on the open-source ecosystem around Streamlit, scikit-learn, XGBoost, Ligh
 
 <div align="center">
 
-**Developed by [SORADATA](https://github.com/SORADATA)**
+**Developed by [Moussa Sissoko](https://github.com/SORADATA) & [Mathias Ewakina AWELI](https://github.com/mathiawelia-cyber)**
 
 </div>

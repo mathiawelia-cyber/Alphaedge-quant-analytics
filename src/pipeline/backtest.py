@@ -29,6 +29,7 @@ logger = setup_logger("backtest")
 MAX_PRICE_FFILL_DAYS = 5
 MAX_ACCEPTABLE_MISSING_RATIO = 0.05
 MIN_FEATURE_HISTORY = 12
+BL_RISK_AVERSION = 2.5  # coefficient d'aversion au risque usuel (He & Litterman)
 
 
 # =============================================================================
@@ -69,33 +70,59 @@ def get_optimal_weights(
                 )
                 omega = np.diag(np.diag(cov.loc[valid_tickers, valid_tickers]) * 0.1)
 
+                # Prior d'équilibre (rendements implicites d'un portefeuille
+                # équipondéré) : la moyenne historique est trop bruitée et
+                # écrase les vues du modèle.
+                eq_weights = pd.Series(1.0 / n_assets, index=prices_df.columns)
+                pi_eq = black_litterman.market_implied_prior_returns(
+                    eq_weights, BL_RISK_AVERSION, cov
+                )
+
                 bl = black_litterman.BlackLittermanModel(
                     cov,
-                    pi=prior,
+                    pi=pi_eq,
                     absolute_views=dict(zip(valid_tickers, q_views)),
                     P=p_matrix,
                     Q=q_views,
                     omega=omega,
                 )
-                ret_bl = bl.bl_returns()
-                bl.bl_cov()
+                ret_bl = bl.bl_returns().loc[valid_tickers]
+                bounds = _feasible_bounds(len(valid_tickers))
+                hist_rets = prices_df[valid_tickers].pct_change().dropna()
 
-                # Optimisation CVaR (Expected Shortfall à 95%) avec les retours Black-Litterman
-                ef = EfficientCVaR(
-                    ret_bl,
-                    prices_df[valid_tickers].pct_change().dropna(),
-                    beta=0.95,
-                    weight_bounds=WEIGHT_BOUNDS,
+                # min_cvar() seul ignore les rendements espérés : les vues
+                # Black-Litterman n'auraient alors aucun effet sur les poids.
+                # On vise donc un rendement cible situé à mi-chemin entre le
+                # portefeuille de CVaR minimale et le rendement BL maximal
+                # atteignable sous contraintes de poids.
+                ef_min = EfficientCVaR(
+                    ret_bl, hist_rets, beta=0.95, weight_bounds=bounds
                 )
-                ef.min_cvar()
-                return dict(ef.clean_weights()), "black_litterman_cvar"
+                ef_min.min_cvar()
+                w_min = pd.Series(ef_min.clean_weights())
+                r_min = float((w_min * ret_bl).sum())
+                r_max = _max_bounded_return(ret_bl, bounds)
+                target = r_min + 0.5 * (r_max - r_min)
+
+                if r_max - r_min > 1e-6:
+                    try:
+                        ef = EfficientCVaR(
+                            ret_bl, hist_rets, beta=0.95, weight_bounds=bounds
+                        )
+                        ef.efficient_return(target)
+                        return dict(ef.clean_weights()), "black_litterman_cvar"
+                    except Exception as exc:
+                        logger.info(
+                            f"Rendement cible BL non atteignable ({exc}) -> min CVaR."
+                        )
+                return dict(w_min), "black_litterman_min_cvar"
 
         # Fallback CVaR pur sur l'historique si aucune probabilité ML n'est dispo
         ef = EfficientCVaR(
             prior,
             prices_df.pct_change().dropna(),
             beta=0.95,
-            weight_bounds=WEIGHT_BOUNDS,
+            weight_bounds=_feasible_bounds(n_assets),
         )
         ef.min_cvar()
         return dict(ef.clean_weights()), "min_cvar"
@@ -105,6 +132,42 @@ def get_optimal_weights(
             f"Optimisation CVaR/Black-Litterman a échoué ({exc}) -> fallback equal_weight."
         )
         return {t: 1.0 / n_assets for t in prices_df.columns}, "equal_weight"
+
+
+def _feasible_bounds(n_assets: int) -> tuple[float, float]:
+    """Élargit la borne haute si n_assets * max < 1 (ex. 3 titres plafonnés à 20 %)."""
+    low, high = WEIGHT_BOUNDS
+    high = max(high, min(1.0, 2.0 / n_assets))
+    low = min(low, 1.0 / n_assets)
+    return low, high
+
+
+def _max_bounded_return(expected: pd.Series, bounds: tuple[float, float]) -> float:
+    """Rendement maximal atteignable (long-only, somme = 1, bornes de poids)."""
+    low, high = bounds
+    weights = pd.Series(low, index=expected.index)
+    remaining = 1.0 - weights.sum()
+    for ticker in expected.sort_values(ascending=False).index:
+        add = min(high - low, remaining)
+        weights[ticker] += add
+        remaining -= add
+        if remaining <= 1e-12:
+            break
+    return float((weights * expected).sum())
+
+
+def resolve_train_end(model: Any) -> pd.Timestamp | None:
+    """Date de fin des données d'entraînement du modèle (None si inconnue)."""
+    candidates = [model]
+    try:
+        candidates.append(model._model_impl.python_model)
+    except Exception:
+        pass
+    for candidate in candidates:
+        train_end = getattr(candidate, "train_end_", None)
+        if train_end is not None:
+            return pd.Timestamp(train_end)
+    return None
 
 
 def _score_with_model(model: Any, features: pd.DataFrame) -> np.ndarray:
@@ -238,8 +301,14 @@ def _simulate_period(
 
 
 def backtest_strategy_with_rebalancing(
-    df_daily, df_monthly, model, benchmark_ticker, market_config
+    df_daily, df_monthly, model, benchmark_ticker, market_config, oos_start=None
 ):
+    """
+    oos_start : première date hors échantillon (fin d'entraînement du modèle).
+    Les mois antérieurs sont exclus pour ne pas évaluer le modèle sur des
+    données qu'il a déjà vues. S'il reste moins de 2 mois, le backtest tourne
+    sur toute la fenêtre et le résultat est signalé comme in-sample.
+    """
     valid_history_mask = _filter_warmup_period(df_monthly)
 
     df_monthly_feat = add_all_features(df_monthly.copy(), market_config)
@@ -268,10 +337,37 @@ def backtest_strategy_with_rebalancing(
         drifted_allocation,
         period_frames,
         rebalance_log,
-    ) = 100.0, 100.0, {}, [], []
+    ) = (
+        100.0,
+        100.0,
+        {},
+        [],
+        [],
+    )
     monthly_dates = (
         df_monthly_feat.index.get_level_values("date").unique().sort_values()
     )
+
+    in_sample = False
+    if oos_start is not None:
+        oos_dates = monthly_dates[monthly_dates > pd.Timestamp(oos_start)]
+        if len(oos_dates) >= 2:
+            logger.info(
+                f"Backtest hors échantillon à partir de {oos_dates[0].date()} "
+                f"(fin d'entraînement : {pd.Timestamp(oos_start).date()})."
+            )
+            monthly_dates = oos_dates
+        else:
+            in_sample = True
+            logger.warning(
+                "Moins de 2 mois après la fin d'entraînement : backtest IN-SAMPLE "
+                "(résultats optimistes)."
+            )
+    else:
+        in_sample = True
+        logger.warning(
+            "Date de fin d'entraînement inconnue : backtest potentiellement IN-SAMPLE."
+        )
 
     if len(monthly_dates) < 2:
         raise ValueError(
@@ -309,9 +405,11 @@ def backtest_strategy_with_rebalancing(
                 )
                 allocation = {t: w for t, w in weights.items() if w > 1e-4}
 
+        # Les features sont calculées à la clôture de month_date : la position
+        # ne peut capter que les rendements des séances suivantes.
         trading_days = daily_prices.index[
-            (daily_prices.index >= month_date)
-            & (daily_prices.index < monthly_dates[i + 1])
+            (daily_prices.index > month_date)
+            & (daily_prices.index <= monthly_dates[i + 1])
         ]
         period_df, portfolio_value, benchmark_value, drifted_allocation = (
             _simulate_period(
@@ -327,7 +425,11 @@ def backtest_strategy_with_rebalancing(
         period_frames.append(period_df)
         rebalance_log.append({"Date": month_date, "Allocation": allocation})
 
-    return pd.concat(period_frames), pd.DataFrame(rebalance_log).set_index("Date"), {}
+    return (
+        pd.concat(period_frames),
+        pd.DataFrame(rebalance_log).set_index("Date"),
+        {"in_sample": in_sample, "start": str(monthly_dates[0].date())},
+    )
 
 
 def generate_live_signals(
